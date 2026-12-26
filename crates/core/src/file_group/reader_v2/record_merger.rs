@@ -39,7 +39,7 @@ use crate::Result;
 /// is NOT default: `Integer(0).equals(Long(0))` is `false` in Java, so a
 /// delete carrying a real ordering value of `0` is ordering-compared, not treated
 /// as natural-order.
-fn is_default_ordering(ordering_value: Option<&OrderingValue>) -> bool {
+pub(crate) fn is_default_ordering(ordering_value: Option<&OrderingValue>) -> bool {
     ordering_value.is_none_or(OrderingValue::is_default)
 }
 

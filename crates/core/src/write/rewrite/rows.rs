@@ -21,7 +21,7 @@
 
 use super::*;
 use crate::file_group::reader_v2::record_context::RecordContext;
-use crate::file_group::reader_v2::record_merger::should_keep_newer_ordering;
+use crate::file_group::reader_v2::record_merger::{is_default_ordering, should_keep_newer_ordering};
 
 /// Select winners in input order. Java takes the newer row on a tie, or
 /// whenever either version is a delete with natural (commit-time) ordering.
@@ -387,7 +387,8 @@ pub(super) fn keys(batch: &RecordBatch, field: &str) -> Result<Vec<String>> {
 ///
 /// The row with the highest value across `ordering_fields` wins (ties: later
 /// occurrence), matching Java precombine; with no ordering fields the last
-/// occurrence wins.
+/// occurrence wins. A delete with the default ordering value (a null one, say)
+/// wins over the rows before it, as [`winning_rows`] applies it to a stored row.
 pub(super) fn deduplicate_last_by_key<'a>(
     batch: &RecordBatch,
     keys: impl Iterator<Item = &'a str>,
@@ -423,6 +424,24 @@ fn winner_rows<'a>(
             )
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
+    let markers = delete_marker_rows(batch);
+    let orderings = if markers.contains(&true) {
+        RecordContext {
+            ordering_field_names: ordering_fields.to_vec(),
+            ..Default::default()
+        }
+        .get_ordering_values(batch)?
+    } else {
+        None
+    };
+    // As in `should_keep_newer_ordering`, a delete with the default ordering
+    // value is not compared: it wins over an earlier row and loses to a later one.
+    let is_natural_delete = |row: u32| {
+        markers[row as usize]
+            && orderings
+                .as_ref()
+                .is_some_and(|values| is_default_ordering(values[row as usize].as_ref()))
+    };
     let mut winners: HashMap<&str, u32> = HashMap::with_capacity(batch.num_rows());
     for (index, key) in keys.enumerate() {
         let index = index as u32;
@@ -432,12 +451,14 @@ fn winner_rows<'a>(
             }
             std::collections::hash_map::Entry::Occupied(mut winner) => {
                 let existing = *winner.get();
-                let keep_new = comparators
-                    .iter()
-                    .map(|cmp| cmp(index as usize, existing as usize))
-                    .find(|ordering| *ordering != std::cmp::Ordering::Equal)
-                    .unwrap_or(std::cmp::Ordering::Greater)
-                    != std::cmp::Ordering::Less;
+                let keep_new = is_natural_delete(existing)
+                    || is_natural_delete(index)
+                    || comparators
+                        .iter()
+                        .map(|cmp| cmp(index as usize, existing as usize))
+                        .find(|ordering| *ordering != std::cmp::Ordering::Equal)
+                        .unwrap_or(std::cmp::Ordering::Greater)
+                        != std::cmp::Ordering::Less;
                 if keep_new {
                     winner.insert(index);
                 }
@@ -718,5 +739,30 @@ mod tests {
                 assert_eq!(selected, vec![0, 5, 6, 8, 9, 11, 13]);
             }
         }
+    }
+
+    #[test]
+    fn test_dedup_applies_a_default_ordering_delete_in_either_position() {
+        // Keys a and b delete after a live row, with a null and an `int` 0
+        // ordering value; key c writes a live row after the delete.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("ts", DataType::Int32, true),
+            Field::new("_hoodie_is_deleted", DataType::Boolean, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(arrow::array::Int32Array::from(vec![
+                    Some(10), None, Some(10), Some(0), None, Some(10),
+                ])),
+                Arc::new(BooleanArray::from(vec![
+                    false, true, false, true, true, false,
+                ])),
+            ],
+        )
+        .unwrap();
+        let keys = ["a", "a", "b", "b", "c", "c"];
+        let winners = winner_rows(&batch, keys.into_iter(), &["ts".to_string()]).unwrap();
+        assert_eq!(winners, Some(vec![1, 3, 5]));
     }
 }

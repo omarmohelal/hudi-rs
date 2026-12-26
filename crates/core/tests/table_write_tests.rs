@@ -1549,6 +1549,69 @@ async fn test_cow_event_time_upsert_merges_only_touched_keys() {
     assert_eq!(ordered_flagged_rows(&batches), expected);
 }
 
+/// A delete with a null ordering value removes a row of the same upsert, as it
+/// removes a stored one, and a row after it is written.
+#[tokio::test]
+async fn test_upsert_applies_a_null_ordering_delete_to_an_earlier_row_of_the_batch() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("value", DataType::Int64, false),
+        Field::new("event_time", DataType::Int64, true),
+        Field::new("_hoodie_is_deleted", DataType::Boolean, true),
+    ]));
+    let mutation = |rows: Vec<(&str, i64, Option<i64>, bool)>| {
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.0))),
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.1))),
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|r| r.2).collect::<Vec<_>>(),
+                )),
+                Arc::new(BooleanArray::from(
+                    rows.iter().map(|r| r.3).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .unwrap()
+    };
+
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        let dir = tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("t")
+            .with_table_type(table_type.clone())
+            .with_record_key_fields(["id"])
+            .with_ordering_fields(["event_time"])
+            .create()
+            .await
+            .unwrap();
+        table
+            .upsert([mutation(vec![("stored", 1, Some(100), false)])])
+            .await
+            .unwrap();
+        table
+            .upsert([mutation(vec![
+                ("deleted", 1, Some(10), false),
+                ("deleted", 1, None, true),
+                ("stored", 2, Some(200), false),
+                ("stored", 2, None, true),
+                ("rewritten", 1, Some(10), false),
+                ("rewritten", 1, None, true),
+                ("rewritten", 3, Some(5), false),
+            ])])
+            .await
+            .unwrap();
+
+        let batches = table.read(&ReadOptions::new()).await.unwrap();
+        assert_eq!(
+            ordered_flagged_rows(&batches),
+            vec![("rewritten".to_string(), 3, 5, false)],
+            "{table_type:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_cow_upsert_natural_delete_applies_and_stale_upsert_skips_rewrite() {
     let dir = tempdir().unwrap();
