@@ -21,7 +21,9 @@
 
 use super::*;
 use crate::file_group::reader_v2::record_context::RecordContext;
-use crate::file_group::reader_v2::record_merger::{is_default_ordering, should_keep_newer_ordering};
+use crate::file_group::reader_v2::record_merger::{
+    is_default_ordering, should_keep_newer_ordering,
+};
 
 /// Select winners in input order. Java takes the newer row on a tie, or
 /// whenever either version is a delete with natural (commit-time) ordering.
@@ -753,7 +755,12 @@ mod tests {
             schema,
             vec![
                 Arc::new(arrow::array::Int32Array::from(vec![
-                    Some(10), None, Some(10), Some(0), None, Some(10),
+                    Some(10),
+                    None,
+                    Some(10),
+                    Some(0),
+                    None,
+                    Some(10),
                 ])),
                 Arc::new(BooleanArray::from(vec![
                     false, true, false, true, true, false,
